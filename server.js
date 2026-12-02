@@ -27,6 +27,19 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
+/**
+ * www.lexia.cz -> lexia.cz (301). Hlavní adresa je lexia.cz (SITE_ORIGIN níž),
+ * bez přesměrování by Google viděl dvě kopie webu. Jen GET/HEAD, ať se
+ * neztratí odeslaný formulář; railwayová adresa zůstává beze změny.
+ */
+app.use((req, res, next) => {
+  if ((req.method === 'GET' || req.method === 'HEAD')
+    && String(req.hostname || '').toLowerCase() === 'www.lexia.cz') {
+    return res.redirect(301, 'https://lexia.cz' + req.originalUrl);
+  }
+  next();
+});
+
 // ---------------------------------------------------------------- pomocné
 
 /** Soubory, které nemají co dělat na veřejném webu. */
@@ -811,6 +824,75 @@ app.use('/editor', editor);
 
 // ------------------------------------------------------- veřejné stránky
 
+// ------------------------------------------------------------------ SEO
+
+/**
+ * robots.txt, sitemap.xml a kanonická adresa. Do 1. 12. 2026 web nic z toho
+ * neměl: /robots.txt i /sitemap.xml vracely 404 a stejný obsah se dal najít na
+ * lexia.cz, www.lexia.cz i na railwayové adrese, bez určení, která je hlavní.
+ *
+ * Hlavní adresa je https://lexia.cz (na ni míří absolutní odkazy ve stránkách).
+ * Railwayová adresa je náhled se skrytými stránkami, proto ji robots.txt celou
+ * zakazuje — do vyhledávání patří jen ostrý web.
+ */
+const SITE_ORIGIN = 'https://lexia.cz';
+const SITEMAP_VYNECHAT = [
+  /^404\.html$/, /^platba\.html$/, /^popup-/, /^(www|elearning)\//,
+  /^(akce|sluzby|nabidka)\.html$/,
+];
+
+/** Soubor stránky -> veřejná adresa bez .html (index.html -> adresář). */
+function verejnaCesta(rel) {
+  if (rel === 'index.html') return '/';
+  if (rel.endsWith('/index.html')) {
+    const dir = '/' + rel.slice(0, -'/index.html'.length);
+    const prepis = Object.keys(REWRITES).find((k) => REWRITES[k] === dir + '/index.html');
+    return prepis || dir;
+  }
+  return '/' + rel.replace(/\.html$/, '');
+}
+
+app.get('/robots.txt', (req, res) => {
+  const ostry = OSTRE_HOSTY.has(String(req.hostname || '').toLowerCase());
+  res.type('text/plain; charset=utf-8').setHeader('Cache-Control', 'public, max-age=3600');
+  if (!ostry) return res.send('User-agent: *\nDisallow: /\n');
+  res.send([
+    'User-agent: *',
+    'Allow: /',
+    'Disallow: /editor',
+    'Disallow: /api/',
+    'Disallow: /platba',
+    '',
+    `Sitemap: ${SITE_ORIGIN}/sitemap.xml`,
+    '',
+  ].join('\n'));
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const urls = listPages()
+    .filter((rel) => !isDenied(rel) && !SITEMAP_VYNECHAT.some((re) => re.test(rel)))
+    .map((rel) => {
+      const lastmod = fs.statSync(path.join(ROOT, rel)).mtime.toISOString().slice(0, 10);
+      return `  <url><loc>${SITE_ORIGIN}${verejnaCesta(rel)}</loc><lastmod>${lastmod}</lastmod></url>`;
+    });
+  res.type('application/xml; charset=utf-8').setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`);
+});
+
+/**
+ * Doplní <link rel="canonical">, pokud ho stránka sama nemá. Stránky mimo
+ * sitemapu (404, platba, popupy, skryté na ostrém webu) ho nedostanou —
+ * kanonická adresa by mířila na stránku s noindex nebo na 404.
+ */
+function vlozKanonickou(html, rel) {
+  if (SITEMAP_VYNECHAT.some((re) => re.test(rel))) return html;
+  if (/<link[^>]+rel=["']canonical["']/i.test(html)) return html;
+  const i = html.search(/<\/head>/i);
+  if (i < 0) return html;
+  return `${html.slice(0, i)}  <link rel="canonical" href="${SITE_ORIGIN}${verejnaCesta(rel)}">\n${html.slice(i)}`;
+}
+
+
 /**
  * Skryté na ostrém webu, dostupné na Railway. Musí běžet PŘED servírováním
  * stránek i statiky, jinak by ji `express.static` vydal dřív, než se sem
@@ -868,7 +950,8 @@ app.use((req, res, next) => {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     auth.refreshCookie(req, res);
   }
-  res.send(merit ? vlozMereni(html) : html);
+  const sKanonickou = editMode ? html : vlozKanonickou(html, page);
+  res.send(merit ? vlozMereni(sKanonickou) : sKanonickou);
 });
 
 app.use((req, res, next) => {
