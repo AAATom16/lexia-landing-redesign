@@ -780,6 +780,66 @@ function updateSubjectBlocks() {
 
 
 /**
+ * Cloudflare Turnstile (spam). Skript se načte až u první stránky s formulářem,
+ * widget je v režimu `interaction-only` (nevidět, dokud by nebyla potřeba
+ * interakce), takže nehýbe rozložením. Token jde na server v hlavičce
+ * `X-Turnstile-Token`. Nenačte-li se Cloudflare (blokátor), formulář se odešle
+ * bez tokenu a rozhodne server.
+ */
+const TURNSTILE_SITE_KEY = window.LEXIA_TURNSTILE_SITE_KEY || '0x4AAAAAAGchNTBAO6TsodDp';
+let turnstileNacteni = null;
+
+function nactiTurnstile() {
+  if (turnstileNacteni) return turnstileNacteni;
+  turnstileNacteni = new Promise((resolve) => {
+    if (window.turnstile) return resolve(window.turnstile);
+    const s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.async = true;
+    s.onload = () => resolve(window.turnstile || null);
+    s.onerror = () => resolve(null);
+    document.head.appendChild(s);
+  });
+  return turnstileNacteni;
+}
+
+/** Vrátí { token(), reset() } pro formulář; `token()` čeká nejvýš ~10 s. */
+function initTurnstile(form) {
+  const misto = document.createElement('div');
+  misto.style.cssText = 'height:0;overflow:visible;margin:0;';
+  form.appendChild(misto);
+  let id = null;
+  let hotovo = null;
+  const start = nactiTurnstile().then((ts) => {
+    if (!ts) return null;
+    try {
+      id = ts.render(misto, {
+        sitekey: TURNSTILE_SITE_KEY,
+        appearance: 'interaction-only',
+        execution: 'render',
+        callback: (t) => { if (hotovo) hotovo(t); },
+      });
+    } catch (_) { return null; }
+    return ts;
+  });
+  return {
+    async token() {
+      const ts = await start;
+      if (!ts || id === null) return '';
+      const hned = ts.getResponse(id);
+      if (hned) return hned;
+      return new Promise((resolve) => {
+        const t = setTimeout(() => { hotovo = null; resolve(''); }, 10000);
+        hotovo = (v) => { clearTimeout(t); hotovo = null; resolve(v); };
+      });
+    },
+    reset() {
+      if (window.turnstile && id !== null) { try { window.turnstile.reset(id); } catch (_) { /* nic */ } }
+    },
+  };
+}
+
+/**
  * Formuláře na webu: odešle je na náš server, který je předá do drAIve.
  *
  * Přes vlastní server schválně. drAIve pouští přes CORS jen *.lexia.cz, takže
@@ -791,6 +851,7 @@ function initWebForms() {
   document.querySelectorAll('form[data-form]').forEach((form) => {
     const druh = form.getAttribute('data-form');
     const prilohy = initPrilohy(form, druh);
+    const turnstile = initTurnstile(form);
 
     // LEX-76 — pole s termínem se ukáže až u odpovědi „Ano" a je pak povinné.
     // Minulé datum kalendář nenabídne: „do kdy" nikdy neleží za námi.
@@ -894,7 +955,7 @@ function initWebForms() {
       const soubory = bezPriloh || !prilohy ? [] : prilohy.soubory();
 
       try {
-        const vysledek = await odesliSOpakovanim(cil, () => sestavData(bezPriloh));
+        const vysledek = await odesliSOpakovanim(cil, () => sestavData(bezPriloh), turnstile);
         const res = vysledek.res;
         if (!res.ok) {
           throw Object.assign(new Error(String(res.status)), { pokus: vysledek.pokus });
@@ -951,14 +1012,26 @@ const PRODLEVA_OPAKOVANI_MS = 1500;
 // Schránka pro hlášení případů (do ní drAIve posílá i žádosti z formuláře).
 const EMAIL_PRO_PRILOHY = 'pravnipomoc@lexia.cz';
 
-async function odesliSOpakovanim(cil, sestav) {
+async function odesliSOpakovanim(cil, sestav, turnstile) {
+  // Token je jednorázový: po každém pokusu se widget resetuje a druhý pokus
+  // si vyžádá nový.
+  const posli = async () => {
+    const headers = {};
+    const token = turnstile ? await turnstile.token() : '';
+    if (token) headers['X-Turnstile-Token'] = token;
+    try {
+      return await fetch(cil, { method: 'POST', body: sestav(), headers });
+    } finally {
+      if (turnstile) turnstile.reset();
+    }
+  };
   try {
-    return { res: await fetch(cil, { method: 'POST', body: sestav() }), pokus: 1 };
+    return { res: await posli(), pokus: 1 };
   } catch (_) {
     await new Promise((r) => setTimeout(r, PRODLEVA_OPAKOVANI_MS));
   }
   try {
-    return { res: await fetch(cil, { method: 'POST', body: sestav() }), pokus: 2 };
+    return { res: await posli(), pokus: 2 };
   } catch (err) {
     const chyba = err instanceof Error ? err : new Error(String(err));
     throw Object.assign(chyba, { sitova: true, pokus: 2, sondaOk: await sondaSpojeni() });

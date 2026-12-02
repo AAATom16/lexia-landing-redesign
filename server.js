@@ -773,9 +773,53 @@ function preposliDoDraive(cilovaAdresa) {
   };
 }
 
-app.post('/api/formular', preposliDoDraive(DRAIVE_FORM_URL));
+/**
+ * Cloudflare Turnstile — ochrana veřejných formulářů proti spamu.
+ *
+ * Prohlížeč pošle token v hlavičce `X-Turnstile-Token` (tělo formuláře je
+ * multipart a jde dál nedotčené, proto ne v těle). Server ho ověří přes
+ * siteverify. Bez TURNSTILE_SECRET_KEY se ověření přeskočí (fail-open), ať
+ * nasazení před nastavením klíče formuláře nerozbije. Při výpadku Cloudflare
+ * (síť, timeout 5 s) žádost projde: radši spam než ztracený klient.
+ * Token ani klíč se nikdy nelogují.
+ */
+const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+let turnstileBezKlicePripomenuto = false;
+
+async function overTurnstile(req, res, next) {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret) {
+    if (!turnstileBezKlicePripomenuto) {
+      turnstileBezKlicePripomenuto = true;
+      console.warn('[lexia] TURNSTILE_SECRET_KEY není nastaven, ověření Turnstile je vypnuté.');
+    }
+    return next();
+  }
+  const token = String(req.get('x-turnstile-token') || '').slice(0, 2048);
+  if (!token) {
+    return res.status(400).json({ error: 'Nepodařilo se ověřit, že nejste robot. Obnovte stránku a zkuste to prosím znovu.' });
+  }
+  try {
+    const telo = new URLSearchParams({ secret, response: token });
+    if (req.ip) telo.set('remoteip', req.ip);
+    const odpoved = await fetch(TURNSTILE_VERIFY_URL, {
+      method: 'POST',
+      body: telo,
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await odpoved.json();
+    if (data && data.success === true) return next();
+    console.warn('[lexia] Turnstile zamítl žádost:', JSON.stringify((data && data['error-codes']) || []));
+    return res.status(400).json({ error: 'Ověření, že nejste robot, se nezdařilo. Obnovte stránku a zkuste to prosím znovu.' });
+  } catch (e) {
+    console.error('[lexia] Turnstile siteverify nedostupné, žádost propouštím:', e.name || 'chyba');
+    return next();
+  }
+}
+
+app.post('/api/formular', overTurnstile, preposliDoDraive(DRAIVE_FORM_URL));
 // Hlášení pojistné události — zakládá v drAIve případ, proto jiný endpoint.
-app.post('/api/zadost-o-pravni-pomoc', preposliDoDraive(DRAIVE_PRIPAD_URL));
+app.post('/api/zadost-o-pravni-pomoc', overTurnstile, preposliDoDraive(DRAIVE_PRIPAD_URL));
 
 /**
  * LEX-147 — prohlížeč hlásí, že odeslání formuláře selhalo (`script.js`,
