@@ -27,6 +27,19 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
+/**
+ * www.lexia.cz -> lexia.cz (301). Hlavní adresa je lexia.cz (SITE_ORIGIN níž),
+ * bez přesměrování by Google viděl dvě kopie webu. Jen GET/HEAD, ať se
+ * neztratí odeslaný formulář; railwayová adresa zůstává beze změny.
+ */
+app.use((req, res, next) => {
+  if ((req.method === 'GET' || req.method === 'HEAD')
+    && String(req.hostname || '').toLowerCase() === 'www.lexia.cz') {
+    return res.redirect(301, 'https://lexia.cz' + req.originalUrl);
+  }
+  next();
+});
+
 // ---------------------------------------------------------------- pomocné
 
 /** Soubory, které nemají co dělat na veřejném webu. */
