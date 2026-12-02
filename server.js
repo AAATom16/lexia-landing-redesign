@@ -786,6 +786,21 @@ function preposliDoDraive(cilovaAdresa) {
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 let turnstileBezKlicePripomenuto = false;
 
+// Chyby, za které návštěvník nemůže (špatně nastavený klíč, potíž u Cloudflare).
+// Žádost se při nich propustí — jinak by překlep v proměnné zahodil všechny
+// formuláře.
+const TURNSTILE_CHYBY_NA_NASI_STRANE = new Set([
+  'missing-input-secret', 'invalid-input-secret', 'bad-request', 'internal-error',
+]);
+
+function odmitniTurnstile(res) {
+  // `kod` čte script.js a ukáže podle něj hlášku; `error` je pro ostatní klienty.
+  return res.status(400).json({
+    kod: 'turnstile',
+    error: 'Nepodařilo se ověřit, že nejste robot. Zkuste formulář odeslat prosím znovu.',
+  });
+}
+
 async function overTurnstile(req, res, next) {
   const secret = process.env.TURNSTILE_SECRET_KEY;
   if (!secret) {
@@ -797,7 +812,13 @@ async function overTurnstile(req, res, next) {
   }
   const token = String(req.get('x-turnstile-token') || '').slice(0, 2048);
   if (!token) {
-    return res.status(400).json({ error: 'Nepodařilo se ověřit, že nejste robot. Obnovte stránku a zkuste to prosím znovu.' });
+    // Prohlížeči se nenačetl skript Cloudflare (blokátor, firemní síť). Žádost
+    // propustíme, ať nepřijdeme o klienta; počet je vidět v logu.
+    if (String(req.get('x-turnstile-stav') || '') === 'nenacteno') {
+      console.warn('[lexia] Turnstile se v prohlížeči nenačetl, žádost propouštím bez ověření.');
+      return next();
+    }
+    return odmitniTurnstile(res);
   }
   try {
     const telo = new URLSearchParams({ secret, response: token });
@@ -809,8 +830,13 @@ async function overTurnstile(req, res, next) {
     });
     const data = await odpoved.json();
     if (data && data.success === true) return next();
-    console.warn('[lexia] Turnstile zamítl žádost:', JSON.stringify((data && data['error-codes']) || []));
-    return res.status(400).json({ error: 'Ověření, že nejste robot, se nezdařilo. Obnovte stránku a zkuste to prosím znovu.' });
+    const kody = (data && Array.isArray(data['error-codes']) && data['error-codes']) || [];
+    if (!odpoved.ok || kody.some((k) => TURNSTILE_CHYBY_NA_NASI_STRANE.has(k))) {
+      console.error('[lexia] Turnstile hlásí chybu na naší straně, žádost propouštím:', JSON.stringify(kody));
+      return next();
+    }
+    console.warn('[lexia] Turnstile zamítl žádost:', JSON.stringify(kody));
+    return odmitniTurnstile(res);
   } catch (e) {
     console.error('[lexia] Turnstile siteverify nedostupné, žádost propouštím:', e.name || 'chyba');
     return next();

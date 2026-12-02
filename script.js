@@ -784,7 +784,7 @@ function updateSubjectBlocks() {
  * widget je v režimu `interaction-only` (nevidět, dokud by nebyla potřeba
  * interakce), takže nehýbe rozložením. Token jde na server v hlavičce
  * `X-Turnstile-Token`. Nenačte-li se Cloudflare (blokátor), formulář se odešle
- * bez tokenu a rozhodne server.
+ * bez tokenu s hlavičkou `X-Turnstile-Stav: nenacteno` a server ho propustí.
  */
 const TURNSTILE_SITE_KEY = window.LEXIA_TURNSTILE_SITE_KEY || '0x4AAAAAAGchNTBAO6TsodDp';
 let turnstileNacteni = null;
@@ -803,38 +803,112 @@ function nactiTurnstile() {
   return turnstileNacteni;
 }
 
-/** Vrátí { token(), reset() } pro formulář; `token()` čeká nejvýš ~10 s. */
+// Jak dlouho se při odeslání čeká na skript Cloudflare a na token. Když se
+// objeví ověření, které musí návštěvník potvrdit sám, čeká se déle.
+const TURNSTILE_CEKANI_MS = 10000;
+const TURNSTILE_CEKANI_INTERAKCE_MS = 120000;
+
+/**
+ * Vrátí { token(), reset(), nacteno(), zviditelni() } pro formulář.
+ *
+ * `token()` nikdy nezůstane viset: na skript i na token čeká nejvýš ~10 s
+ * (při viditelném ověření nejvýš 2 min) a pak vrátí prázdný řetězec.
+ */
 function initTurnstile(form) {
+  // Obal má nulovou výšku, dokud Cloudflare nepotřebuje, aby návštěvník něco
+  // potvrdil — pak se roztáhne, ať ověření nepřekrývá okolí a jde vyřešit.
   const misto = document.createElement('div');
-  misto.style.cssText = 'height:0;overflow:visible;margin:0;';
+  misto.setAttribute('data-no-edit', '');
+  const SKRYTE = 'height:0;overflow:visible;margin:0;';
+  const VIDITELNE = 'margin:14px 0 0;';
+  misto.style.cssText = SKRYTE;
+  const napoveda = document.createElement('p');
+  napoveda.textContent = 'Potvrďte prosím, že nejste robot.';
+  napoveda.style.cssText = 'margin:0 0 8px;font-size:14px;';
+  napoveda.hidden = true;
+  const cil = document.createElement('div');
+  misto.append(napoveda, cil);
   form.appendChild(misto);
+
   let id = null;
   let hotovo = null;
+  let interakce = false;
+  let vzdyViditelne = false;
+
+  const ukaz = (ano) => {
+    misto.style.cssText = ano || vzdyViditelne ? VIDITELNE : SKRYTE;
+    napoveda.hidden = !ano;
+    if (ano && hotovo) {
+      try { misto.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) { /* nic */ }
+    }
+  };
+
+  const vykresli = (ts) => {
+    id = ts.render(cil, {
+      sitekey: TURNSTILE_SITE_KEY,
+      appearance: vzdyViditelne ? 'always' : 'interaction-only',
+      execution: 'render',
+      language: 'cs',
+      callback: (t) => { if (hotovo) hotovo(t); },
+      'before-interactive-callback': () => { interakce = true; ukaz(true); },
+      'after-interactive-callback': () => { interakce = false; ukaz(false); },
+    });
+  };
+
   const start = nactiTurnstile().then((ts) => {
     if (!ts) return null;
-    try {
-      id = ts.render(misto, {
-        sitekey: TURNSTILE_SITE_KEY,
-        appearance: 'interaction-only',
-        execution: 'render',
-        callback: (t) => { if (hotovo) hotovo(t); },
-      });
-    } catch (_) { return null; }
+    try { vykresli(ts); } catch (_) { return null; }
     return ts;
   });
+
   return {
     async token() {
-      const ts = await start;
+      const ts = await Promise.race([
+        start,
+        new Promise((r) => setTimeout(() => r(null), TURNSTILE_CEKANI_MS)),
+      ]);
       if (!ts || id === null) return '';
-      const hned = ts.getResponse(id);
-      if (hned) return hned;
+      try {
+        const propadly = typeof ts.isExpired === 'function' && ts.isExpired(id);
+        const hned = propadly ? '' : ts.getResponse(id);
+        if (hned) return hned;
+        if (propadly) ts.reset(id);
+      } catch (_) { return ''; }
       return new Promise((resolve) => {
-        const t = setTimeout(() => { hotovo = null; resolve(''); }, 10000);
-        hotovo = (v) => { clearTimeout(t); hotovo = null; resolve(v); };
+        const zacatek = Date.now();
+        let t = null;
+        const konec = (v) => { clearTimeout(t); hotovo = null; resolve(v || ''); };
+        const hlidej = () => {
+          // Návštěvník právě řeší viditelné ověření: nechat mu čas.
+          if (interakce && Date.now() - zacatek < TURNSTILE_CEKANI_INTERAKCE_MS) {
+            t = setTimeout(hlidej, 1000);
+            return;
+          }
+          konec('');
+        };
+        t = setTimeout(hlidej, TURNSTILE_CEKANI_MS);
+        hotovo = konec;
+        if (interakce) ukaz(true);
       });
     },
     reset() {
       if (window.turnstile && id !== null) { try { window.turnstile.reset(id); } catch (_) { /* nic */ } }
+    },
+    /** Jestli se skript Cloudflare vůbec načetl (blokátor, firemní síť). */
+    nacteno() {
+      return !!window.turnstile;
+    },
+    /** Po zamítnutí serverem: widget ukázat natrvalo, ať je vidět, co se děje. */
+    zviditelni() {
+      if (vzdyViditelne || !window.turnstile || id === null) return;
+      vzdyViditelne = true;
+      try {
+        window.turnstile.remove(id);
+        id = null;
+        interakce = false;
+        ukaz(false);
+        vykresli(window.turnstile);
+      } catch (_) { /* nic */ }
     },
   };
 }
@@ -958,7 +1032,14 @@ function initWebForms() {
         const vysledek = await odesliSOpakovanim(cil, () => sestavData(bezPriloh), turnstile);
         const res = vysledek.res;
         if (!res.ok) {
-          throw Object.assign(new Error(String(res.status)), { pokus: vysledek.pokus });
+          // Náš server označí zamítnutí ověřením Turnstile (`kod`), ať klient
+          // dostane srozumitelnou hlášku a ne obecnou chybu.
+          const telo = await res.json().catch(() => null);
+          const overeni = !!(telo && telo.kod === 'turnstile');
+          throw Object.assign(
+            new Error(String(res.status) + (overeni ? ' turnstile' : '')),
+            { pokus: vysledek.pokus, overeni },
+          );
         }
         const odpoved = await res.json().catch(() => null);
         ukazPodekovani(bezPriloh, odpoved);
@@ -969,7 +1050,9 @@ function initWebForms() {
         // u hlášení případu — oznamovací kanál (171/2023 Sb.) nesmí posílat
         // důkazy do obecné schránky, tam zůstane jen opakování a hlášení chyby.
         const nabidnout = jePripad && err && err.sitova && soubory.length > 0;
+        if (err && err.overeni) turnstile.zviditelni();
         ukazChybu(form, {
+          overeni: !!(err && err.overeni),
           sitova: !!(err && err.sitova),
           sondaOk: err ? err.sondaOk : null,
           bezPriloh: nabidnout ? (t) => odeslat(true, t) : null,
@@ -1019,6 +1102,9 @@ async function odesliSOpakovanim(cil, sestav, turnstile) {
     const headers = {};
     const token = turnstile ? await turnstile.token() : '';
     if (token) headers['X-Turnstile-Token'] = token;
+    // Skript Cloudflare se nenačetl (blokátor, firemní síť): říct to serveru,
+    // ať žádost nezahodí — klient za to nemůže.
+    else if (turnstile && !turnstile.nacteno()) headers['X-Turnstile-Stav'] = 'nenacteno';
     try {
       return await fetch(cil, { method: 'POST', body: sestav(), headers });
     } finally {
@@ -1259,6 +1345,11 @@ function ukazChybu(form, moznosti) {
     tl.addEventListener('click', () => m.bezPriloh(tl));
     akce.appendChild(tl);
     box.appendChild(akce);
+  } else if (m.overeni) {
+    box.innerHTML = 'Zprávu se nepodařilo odeslat, protože se nezdařilo ověření, že nejste robot. ' +
+      'Zkuste ji prosím odeslat znovu – pokud se u formuláře objeví ověřovací pole, nejdřív ho potvrďte. ' +
+      'Kdyby to nešlo, napište nám na ' + mail +
+      ' nebo zavolejte na +420 465 465 465. Vyplněné údaje zůstávají ve formuláři.';
   } else {
     box.innerHTML = 'Zprávu se nepodařilo odeslat. ' +
       (m.sitova && m.sondaOk === false
