@@ -879,8 +879,13 @@ app.get('/sitemap.xml', (req, res) => {
   res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`);
 });
 
-/** Doplní <link rel="canonical">, pokud ho stránka sama nemá. */
+/**
+ * Doplní <link rel="canonical">, pokud ho stránka sama nemá. Stránky mimo
+ * sitemapu (404, platba, popupy, skryté na ostrém webu) ho nedostanou —
+ * kanonická adresa by mířila na stránku s noindex nebo na 404.
+ */
 function vlozKanonickou(html, rel) {
+  if (SITEMAP_VYNECHAT.some((re) => re.test(rel))) return html;
   if (/<link[^>]+rel=["']canonical["']/i.test(html)) return html;
   const i = html.search(/<\/head>/i);
   if (i < 0) return html;
