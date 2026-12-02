@@ -773,9 +773,79 @@ function preposliDoDraive(cilovaAdresa) {
   };
 }
 
-app.post('/api/formular', preposliDoDraive(DRAIVE_FORM_URL));
+/**
+ * Cloudflare Turnstile — ochrana veřejných formulářů proti spamu.
+ *
+ * Prohlížeč pošle token v hlavičce `X-Turnstile-Token` (tělo formuláře je
+ * multipart a jde dál nedotčené, proto ne v těle). Server ho ověří přes
+ * siteverify. Bez TURNSTILE_SECRET_KEY se ověření přeskočí (fail-open), ať
+ * nasazení před nastavením klíče formuláře nerozbije. Při výpadku Cloudflare
+ * (síť, timeout 5 s) žádost projde: radši spam než ztracený klient.
+ * Token ani klíč se nikdy nelogují.
+ */
+const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+let turnstileBezKlicePripomenuto = false;
+
+// Chyby, za které návštěvník nemůže (špatně nastavený klíč, potíž u Cloudflare).
+// Žádost se při nich propustí — jinak by překlep v proměnné zahodil všechny
+// formuláře.
+const TURNSTILE_CHYBY_NA_NASI_STRANE = new Set([
+  'missing-input-secret', 'invalid-input-secret', 'bad-request', 'internal-error',
+]);
+
+function odmitniTurnstile(res) {
+  // `kod` čte script.js a ukáže podle něj hlášku; `error` je pro ostatní klienty.
+  return res.status(400).json({
+    kod: 'turnstile',
+    error: 'Nepodařilo se ověřit, že nejste robot. Zkuste formulář odeslat prosím znovu.',
+  });
+}
+
+async function overTurnstile(req, res, next) {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret) {
+    if (!turnstileBezKlicePripomenuto) {
+      turnstileBezKlicePripomenuto = true;
+      console.warn('[lexia] TURNSTILE_SECRET_KEY není nastaven, ověření Turnstile je vypnuté.');
+    }
+    return next();
+  }
+  const token = String(req.get('x-turnstile-token') || '').slice(0, 2048);
+  if (!token) {
+    // Prohlížeči se nenačetl skript Cloudflare (blokátor, firemní síť). Žádost
+    // propustíme, ať nepřijdeme o klienta; počet je vidět v logu.
+    if (String(req.get('x-turnstile-stav') || '') === 'nenacteno') {
+      console.warn('[lexia] Turnstile se v prohlížeči nenačetl, žádost propouštím bez ověření.');
+      return next();
+    }
+    return odmitniTurnstile(res);
+  }
+  try {
+    const telo = new URLSearchParams({ secret, response: token });
+    if (req.ip) telo.set('remoteip', req.ip);
+    const odpoved = await fetch(TURNSTILE_VERIFY_URL, {
+      method: 'POST',
+      body: telo,
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await odpoved.json();
+    if (data && data.success === true) return next();
+    const kody = (data && Array.isArray(data['error-codes']) && data['error-codes']) || [];
+    if (!odpoved.ok || kody.some((k) => TURNSTILE_CHYBY_NA_NASI_STRANE.has(k))) {
+      console.error('[lexia] Turnstile hlásí chybu na naší straně, žádost propouštím:', JSON.stringify(kody));
+      return next();
+    }
+    console.warn('[lexia] Turnstile zamítl žádost:', JSON.stringify(kody));
+    return odmitniTurnstile(res);
+  } catch (e) {
+    console.error('[lexia] Turnstile siteverify nedostupné, žádost propouštím:', e.name || 'chyba');
+    return next();
+  }
+}
+
+app.post('/api/formular', overTurnstile, preposliDoDraive(DRAIVE_FORM_URL));
 // Hlášení pojistné události — zakládá v drAIve případ, proto jiný endpoint.
-app.post('/api/zadost-o-pravni-pomoc', preposliDoDraive(DRAIVE_PRIPAD_URL));
+app.post('/api/zadost-o-pravni-pomoc', overTurnstile, preposliDoDraive(DRAIVE_PRIPAD_URL));
 
 /**
  * LEX-147 — prohlížeč hlásí, že odeslání formuláře selhalo (`script.js`,
