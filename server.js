@@ -839,6 +839,7 @@ const SITE_ORIGIN = 'https://lexia.cz';
 const SITEMAP_VYNECHAT = [
   /^404\.html$/, /^platba\.html$/, /^popup-/, /^(www|elearning)\//,
   /^(akce|sluzby|nabidka)\.html$/,
+  /^google[0-9a-f]+\.html$/, // ověření Google Search Console
 ];
 
 /** Soubor stránky -> veřejná adresa bez .html (index.html -> adresář). */
